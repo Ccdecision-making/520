@@ -1,554 +1,578 @@
-import { useState, useMemo, useRef, useEffect, Suspense } from 'react';
-import { Canvas, useFrame, extend } from '@react-three/fiber';
-import {
-  OrbitControls,
-  Environment,
-  PerspectiveCamera,
-  shaderMaterial,
-  Float,
-  Stars,
-  Sparkles,
-  useTexture
-} from '@react-three/drei';
-import { EffectComposer, Bloom, Vignette } from '@react-three/postprocessing';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, ElementRef } from 'react';
+import { Canvas, useFrame } from '@react-three/fiber';
+import { Environment, OrbitControls, Sparkles, Stars } from '@react-three/drei';
+import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
+import * as random from 'maath/random';
 import * as THREE from 'three';
 import { MathUtils } from 'three';
-import * as random from 'maath/random';
-import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tasks-vision";
+import './App.css';
 
-// --- 动态生成照片列表 (top.jpg + 1.jpg 到 31.jpg) ---
-const TOTAL_NUMBERED_PHOTOS = 31;
-// 修改：将 top.jpg 加入到数组开头
-const bodyPhotoPaths = [
-  '/photos/top.jpg',
-  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `/photos/${i + 1}.jpg`)
-];
+type SceneState = 'CHAOS' | 'FORMED';
+type Vec3 = [number, number, number];
 
-// --- 视觉配置 ---
+const BASE_URL = import.meta.env.BASE_URL;
+const PHOTO_COUNT = 20;
+
+const PHOTO_PATHS = Array.from(
+  { length: PHOTO_COUNT },
+  (_, index) => `${BASE_URL}photos/${index + 1}.jpg`,
+);
+
+const MUSIC_PATH = `${BASE_URL}music/my-only-one.mp3`;
+
+const POLAROID_LAYOUT = PHOTO_PATHS.map((path, index) => {
+  const t = (index / PHOTO_PATHS.length) * Math.PI * 2 + Math.PI * 0.08;
+  const point = heartCurve(t);
+  return {
+    path,
+    x: point.x * 1.9,
+    y: -point.y * 1.55,
+    startX: Math.sin(index * 1.7) * 52,
+    startY: Math.cos(index * 2.1) * 44,
+    rotate: Math.sin(index * 1.3) * 18,
+    delay: index * 0.04,
+  };
+});
+
 const CONFIG = {
   colors: {
-    emerald: '#004225', // 纯正祖母绿
-    gold: '#FFD700',
-    silver: '#ECEFF1',
-    red: '#D32F2F',
-    green: '#2E7D32',
-    white: '#FFFFFF',   // 纯白色
-    warmLight: '#FFD54F',
-    lights: ['#FF0000', '#00FF00', '#0000FF', '#FFFF00'], // 彩灯
-    // 拍立得边框颜色池 (复古柔和色系)
-    borders: ['#FFFAF0', '#F0E68C', '#E6E6FA', '#FFB6C1', '#98FB98', '#87CEFA', '#FFDAB9'],
-    // 圣诞元素颜色
-    giftColors: ['#D32F2F', '#FFD700', '#1976D2', '#2E7D32'],
-    candyColors: ['#FF0000', '#FFFFFF']
+    heart: '#ff4f86',
+    gold: '#ffd3a3',
+    pearl: '#fff8ef',
+    borders: ['#fffaf0', '#ffe2cc', '#ffd6e4', '#f7cab7', '#fff1dc'],
   },
   counts: {
-    foliage: 15000,
-    ornaments: 300,   // 拍立得照片数量
-    elements: 200,    // 圣诞元素数量
-    lights: 400       // 彩灯数量
+    dust: 12000,
+    photos: 0,
   },
-  tree: { height: 22, radius: 9 }, // 树体尺寸
-  photos: {
-    // top 属性不再需要，因为已经移入 body
-    body: bodyPhotoPaths
+  heart: {
+    width: 17,
+    height: 18,
+    depth: 7,
+  },
+};
+
+function easeOutCubic(value: number) {
+  return 1 - Math.pow(1 - value, 3);
+}
+
+function heartCurve(t: number) {
+  const sin = Math.sin(t);
+  return {
+    x: 16 * sin * sin * sin,
+    y:
+      13 * Math.cos(t) -
+      5 * Math.cos(2 * t) -
+      2 * Math.cos(3 * t) -
+      Math.cos(4 * t),
+  };
+}
+
+function getHeartPosition(fill = Math.sqrt(Math.random())): Vec3 {
+  const t = Math.random() * Math.PI * 2;
+  const point = heartCurve(t);
+  const side = Math.sin(t * 2.2);
+  const depth = side * CONFIG.heart.depth * (0.25 + Math.random() * 0.75);
+
+  return [
+    (point.x / 16) * CONFIG.heart.width * fill,
+    (point.y / 13) * CONFIG.heart.height * fill - 1.2,
+    depth,
+  ];
+}
+
+function getHeartSurfacePosition(index: number, total: number): Vec3 {
+  const t = (index / total) * Math.PI * 2 + Math.PI * 0.08;
+  const point = heartCurve(t);
+  const depth = Math.sin(t * 2.1) * CONFIG.heart.depth * 0.75;
+
+  return [
+    (point.x / 16) * CONFIG.heart.width,
+    (point.y / 13) * CONFIG.heart.height - 1.2,
+    depth,
+  ];
+}
+
+function createPolaroidTexture(path: string, index: number, image?: HTMLImageElement) {
+  const canvas = document.createElement('canvas');
+  const width = 720;
+  const height = 900;
+  const context = canvas.getContext('2d');
+
+  canvas.width = width;
+  canvas.height = height;
+
+  if (!context) {
+    return new THREE.CanvasTexture(canvas);
   }
-};
 
-// --- Shader Material (Foliage) ---
-const FoliageMaterial = shaderMaterial(
-  { uTime: 0, uColor: new THREE.Color(CONFIG.colors.emerald), uProgress: 0 },
-  `uniform float uTime; uniform float uProgress; attribute vec3 aTargetPos; attribute float aRandom;
-  varying vec2 vUv; varying float vMix;
-  float cubicInOut(float t) { return t < 0.5 ? 4.0 * t * t * t : 0.5 * pow(2.0 * t - 2.0, 3.0) + 1.0; }
-  void main() {
-    vUv = uv;
-    vec3 noise = vec3(sin(uTime * 1.5 + position.x), cos(uTime + position.y), sin(uTime * 1.5 + position.z)) * 0.15;
-    float t = cubicInOut(uProgress);
-    vec3 finalPos = mix(position, aTargetPos + noise, t);
-    vec4 mvPosition = modelViewMatrix * vec4(finalPos, 1.0);
-    gl_PointSize = (60.0 * (1.0 + aRandom)) / -mvPosition.z;
-    gl_Position = projectionMatrix * mvPosition;
-    vMix = t;
-  }`,
-  `uniform vec3 uColor; varying float vMix;
-  void main() {
-    float r = distance(gl_PointCoord, vec2(0.5)); if (r > 0.5) discard;
-    vec3 finalColor = mix(uColor * 0.3, uColor * 1.2, vMix);
-    gl_FragColor = vec4(finalColor, 1.0);
-  }`
-);
-extend({ FoliageMaterial });
+  const paper = context.createLinearGradient(0, 0, width, height);
+  paper.addColorStop(0, '#fffaf3');
+  paper.addColorStop(1, '#f2d5bf');
+  context.fillStyle = paper;
+  context.fillRect(0, 0, width, height);
 
-// --- Helper: Tree Shape ---
-const getTreePosition = () => {
-  const h = CONFIG.tree.height; const rBase = CONFIG.tree.radius;
-  const y = (Math.random() * h) - (h / 2); const normalizedY = (y + (h/2)) / h;
-  const currentRadius = rBase * (1 - normalizedY); const theta = Math.random() * Math.PI * 2;
-  const r = Math.random() * currentRadius;
-  return [r * Math.cos(theta), y, r * Math.sin(theta)];
-};
+  const photoX = 62;
+  const photoY = 62;
+  const photoW = width - 124;
+  const photoH = 590;
 
-// --- Component: Foliage ---
-const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const materialRef = useRef<any>(null);
-  const { positions, targetPositions, randoms } = useMemo(() => {
-    const count = CONFIG.counts.foliage;
-    const positions = new Float32Array(count * 3); const targetPositions = new Float32Array(count * 3); const randoms = new Float32Array(count);
-    const spherePoints = random.inSphere(new Float32Array(count * 3), { radius: 25 }) as Float32Array;
-    for (let i = 0; i < count; i++) {
-      positions[i*3] = spherePoints[i*3]; positions[i*3+1] = spherePoints[i*3+1]; positions[i*3+2] = spherePoints[i*3+2];
-      const [tx, ty, tz] = getTreePosition();
-      targetPositions[i*3] = tx; targetPositions[i*3+1] = ty; targetPositions[i*3+2] = tz;
-      randoms[i] = Math.random();
+  if (image) {
+    const imageRatio = image.width / image.height;
+    const frameRatio = photoW / photoH;
+    let drawW = photoW;
+    let drawH = photoH;
+    let drawX = photoX;
+    let drawY = photoY;
+
+    if (imageRatio > frameRatio) {
+      drawH = photoH;
+      drawW = photoH * imageRatio;
+      drawX = photoX - (drawW - photoW) / 2;
+    } else {
+      drawW = photoW;
+      drawH = photoW / imageRatio;
+      drawY = photoY - (drawH - photoH) / 2;
     }
+
+    context.save();
+    context.beginPath();
+    context.rect(photoX, photoY, photoW, photoH);
+    context.clip();
+    context.drawImage(image, drawX, drawY, drawW, drawH);
+    context.restore();
+  } else {
+    const placeholder = context.createLinearGradient(photoX, photoY, photoX + photoW, photoY + photoH);
+    placeholder.addColorStop(0, '#321020');
+    placeholder.addColorStop(0.5, '#c64c76');
+    placeholder.addColorStop(1, '#ffd0a3');
+    context.fillStyle = placeholder;
+    context.fillRect(photoX, photoY, photoW, photoH);
+
+    context.fillStyle = 'rgba(255, 255, 255, 0.16)';
+    for (let line = -photoH; line < photoW + photoH; line += 40) {
+      context.save();
+      context.translate(photoX + line, photoY);
+      context.rotate(-0.45);
+      context.fillRect(0, 0, 7, photoH * 1.8);
+      context.restore();
+    }
+
+    context.fillStyle = 'rgba(255, 250, 244, 0.92)';
+    context.font = '800 54px Arial, sans-serif';
+    context.textAlign = 'center';
+    context.fillText(`PHOTO ${index + 1}`, width / 2, 330);
+  }
+
+  context.strokeStyle = 'rgba(60, 22, 34, 0.16)';
+  context.lineWidth = 6;
+  context.strokeRect(photoX, photoY, photoW, photoH);
+
+  context.fillStyle = '#421625';
+  context.font = '700 32px "Microsoft YaHei", Arial, sans-serif';
+  context.textAlign = 'center';
+  context.fillText(image ? '我们的瞬间' : path.replace(BASE_URL, ''), width / 2, 742);
+
+  context.fillStyle = 'rgba(66, 22, 37, 0.58)';
+  context.font = '24px "Microsoft YaHei", Arial, sans-serif';
+  context.fillText('520 memories', width / 2, 794);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 8;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function loadImage(path: string) {
+  return new Promise<HTMLImageElement | undefined>((resolve) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => resolve(undefined);
+    image.src = path;
+  });
+}
+
+function usePhotoTextures(paths: string[]) {
+  const [textures, setTextures] = useState<THREE.CanvasTexture[]>(() =>
+    paths.map((path, index) => createPolaroidTexture(path, index)),
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    Promise.all(paths.map(loadImage)).then((images) => {
+      const nextTextures = paths.map((path, index) =>
+        createPolaroidTexture(path, index, images[index]),
+      );
+
+      if (cancelled) {
+        nextTextures.forEach((texture) => texture.dispose());
+        return;
+      }
+
+      setTextures((current) => {
+        current.forEach((texture) => texture.dispose());
+        return nextTextures;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [paths]);
+
+  useEffect(() => {
+    return () => {
+      textures.forEach((texture) => texture.dispose());
+    };
+  }, [textures]);
+
+  return textures;
+}
+
+function HeartDust({ sceneState }: { sceneState: SceneState }) {
+  const materialRef = useRef<THREE.PointsMaterial>(null);
+  const startPositionsRef = useRef<Float32Array | null>(null);
+  const { positions, targetPositions, randoms } = useMemo(() => {
+    const count = CONFIG.counts.dust;
+    const positions = new Float32Array(count * 3);
+    const targetPositions = new Float32Array(count * 3);
+    const randoms = new Float32Array(count);
+    const spherePoints = random.inSphere(new Float32Array(count * 3), { radius: 34 }) as Float32Array;
+
+    for (let index = 0; index < count; index += 1) {
+      const offset = index * 3;
+      const [tx, ty, tz] = getHeartPosition();
+      positions[offset] = spherePoints[offset];
+      positions[offset + 1] = spherePoints[offset + 1];
+      positions[offset + 2] = spherePoints[offset + 2];
+      targetPositions[offset] = tx;
+      targetPositions[offset + 1] = ty;
+      targetPositions[offset + 2] = tz;
+      randoms[index] = Math.random();
+    }
+
     return { positions, targetPositions, randoms };
   }, []);
-  useFrame((rootState, delta) => {
+
+  const geometry = useMemo(() => {
+    const buffer = new THREE.BufferGeometry();
+    buffer.setAttribute('position', new THREE.BufferAttribute(positions.slice(), 3));
+    buffer.setAttribute('targetPosition', new THREE.BufferAttribute(targetPositions, 3));
+    buffer.setAttribute('randomness', new THREE.BufferAttribute(randoms, 1));
+    startPositionsRef.current = positions;
+    return buffer;
+  }, [positions, targetPositions, randoms]);
+
+  useFrame(({ clock }, delta) => {
+    const startPositions = startPositionsRef.current;
+    if (!startPositions) return;
+
+    const position = geometry.getAttribute('position') as THREE.BufferAttribute;
+    const target = geometry.getAttribute('targetPosition') as THREE.BufferAttribute;
+    const time = clock.elapsedTime;
+    const targetProgress = sceneState === 'FORMED' ? 1 : 0;
+    const progress = MathUtils.damp(
+      materialRef.current?.userData.progress ?? 0,
+      targetProgress,
+      1.35,
+      delta,
+    );
+
     if (materialRef.current) {
-      materialRef.current.uTime = rootState.clock.elapsedTime;
-      const targetProgress = state === 'FORMED' ? 1 : 0;
-      materialRef.current.uProgress = MathUtils.damp(materialRef.current.uProgress, targetProgress, 1.5, delta);
+      materialRef.current.userData.progress = progress;
+      materialRef.current.opacity = 0.22 + progress * 0.58;
     }
+
+    for (let index = 0; index < position.count; index += 1) {
+      const offset = index * 3;
+      const wobble = Math.sin(time * 1.6 + randoms[index] * 8) * 0.05;
+      const tx = target.array[offset] as number;
+      const ty = (target.array[offset + 1] as number) + wobble;
+      const tz = target.array[offset + 2] as number;
+      const t = easeOutCubic(progress);
+
+      position.array[offset] = MathUtils.lerp(startPositions[offset], tx, t);
+      position.array[offset + 1] = MathUtils.lerp(startPositions[offset + 1], ty, t);
+      position.array[offset + 2] = MathUtils.lerp(startPositions[offset + 2], tz, t);
+    }
+
+    position.needsUpdate = true;
   });
+
+  useEffect(() => {
+    return () => geometry.dispose();
+  }, [geometry]);
+
   return (
-    <points>
-      <bufferGeometry>
-        <bufferAttribute attach="attributes-position" args={[positions, 3]} />
-        <bufferAttribute attach="attributes-aTargetPos" args={[targetPositions, 3]} />
-        <bufferAttribute attach="attributes-aRandom" args={[randoms, 1]} />
-      </bufferGeometry>
-      {/* @ts-ignore */}
-      <foliageMaterial ref={materialRef} transparent depthWrite={false} blending={THREE.AdditiveBlending} />
+    <points geometry={geometry}>
+      <pointsMaterial
+        ref={materialRef}
+        color={CONFIG.colors.heart}
+        transparent
+        opacity={0.32}
+        size={0.12}
+        sizeAttenuation
+        depthWrite={false}
+        blending={THREE.AdditiveBlending}
+      />
     </points>
   );
+}
+
+type PhotoLayout = {
+  chaosPos: THREE.Vector3;
+  targetPos: THREE.Vector3;
+  chaosRotation: THREE.Euler;
+  rotationSpeed: THREE.Vector3;
+  scale: number;
+  roll: number;
+  wobbleOffset: number;
+  wobbleSpeed: number;
+  borderColor: string;
 };
 
-// --- Component: Photo Ornaments (Double-Sided Polaroid) ---
-const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const textures = useTexture(CONFIG.photos.body);
-  const count = CONFIG.counts.ornaments;
+function PhotoCard({
+  layout,
+  sceneState,
+  texture,
+}: {
+  layout: PhotoLayout;
+  sceneState: SceneState;
+  texture: THREE.Texture;
+}) {
   const groupRef = useRef<THREE.Group>(null);
+  const currentPos = useRef(layout.chaosPos.clone());
 
-  const borderGeometry = useMemo(() => new THREE.PlaneGeometry(1.2, 1.5), []);
-  const photoGeometry = useMemo(() => new THREE.PlaneGeometry(1, 1), []);
+  useFrame(({ clock, camera }, delta) => {
+    const group = groupRef.current;
+    if (!group) return;
 
-  const data = useMemo(() => {
-    return new Array(count).fill(0).map((_, i) => {
-      const chaosPos = new THREE.Vector3((Math.random()-0.5)*70, (Math.random()-0.5)*70, (Math.random()-0.5)*70);
-      const h = CONFIG.tree.height; const y = (Math.random() * h) - (h / 2);
-      const rBase = CONFIG.tree.radius;
-      const currentRadius = (rBase * (1 - (y + (h/2)) / h)) + 0.5;
-      const theta = Math.random() * Math.PI * 2;
-      const targetPos = new THREE.Vector3(currentRadius * Math.cos(theta), y, currentRadius * Math.sin(theta));
+    const isFormed = sceneState === 'FORMED';
+    const target = isFormed ? layout.targetPos : layout.chaosPos;
+    currentPos.current.lerp(target, delta * (isFormed ? 0.95 : 0.62));
+    group.position.copy(currentPos.current);
+    group.scale.setScalar(layout.scale);
 
-      const isBig = Math.random() < 0.2;
-      const baseScale = isBig ? 2.2 : 0.8 + Math.random() * 0.6;
-      const weight = 0.8 + Math.random() * 1.2;
-      const borderColor = CONFIG.colors.borders[Math.floor(Math.random() * CONFIG.colors.borders.length)];
-
-      const rotationSpeed = {
-        x: (Math.random() - 0.5) * 1.0,
-        y: (Math.random() - 0.5) * 1.0,
-        z: (Math.random() - 0.5) * 1.0
-      };
-      const chaosRotation = new THREE.Euler(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI);
-
-      return {
-        chaosPos, targetPos, scale: baseScale, weight,
-        textureIndex: i % textures.length,
-        borderColor,
-        currentPos: chaosPos.clone(),
-        chaosRotation,
-        rotationSpeed,
-        wobbleOffset: Math.random() * 10,
-        wobbleSpeed: 0.5 + Math.random() * 0.5
-      };
-    });
-  }, [textures, count]);
-
-  useFrame((stateObj, delta) => {
-    if (!groupRef.current) return;
-    const isFormed = state === 'FORMED';
-    const time = stateObj.clock.elapsedTime;
-
-    groupRef.current.children.forEach((group, i) => {
-      const objData = data[i];
-      const target = isFormed ? objData.targetPos : objData.chaosPos;
-
-      objData.currentPos.lerp(target, delta * (isFormed ? 0.8 * objData.weight : 0.5));
-      group.position.copy(objData.currentPos);
-
-      if (isFormed) {
-         const targetLookPos = new THREE.Vector3(group.position.x * 2, group.position.y + 0.5, group.position.z * 2);
-         group.lookAt(targetLookPos);
-
-         const wobbleX = Math.sin(time * objData.wobbleSpeed + objData.wobbleOffset) * 0.05;
-         const wobbleZ = Math.cos(time * objData.wobbleSpeed * 0.8 + objData.wobbleOffset) * 0.05;
-         group.rotation.x += wobbleX;
-         group.rotation.z += wobbleZ;
-
-      } else {
-         group.rotation.x += delta * objData.rotationSpeed.x;
-         group.rotation.y += delta * objData.rotationSpeed.y;
-         group.rotation.z += delta * objData.rotationSpeed.z;
-      }
-    });
+    if (isFormed) {
+      group.lookAt(camera.position);
+      group.rotateZ(layout.roll + Math.sin(clock.elapsedTime * layout.wobbleSpeed + layout.wobbleOffset) * 0.035);
+    } else {
+      group.rotation.x += delta * layout.rotationSpeed.x;
+      group.rotation.y += delta * layout.rotationSpeed.y;
+      group.rotation.z += delta * layout.rotationSpeed.z;
+    }
   });
 
   return (
-    <group ref={groupRef}>
-      {data.map((obj, i) => (
-        <group key={i} scale={[obj.scale, obj.scale, obj.scale]} rotation={state === 'CHAOS' ? obj.chaosRotation : [0,0,0]}>
-          {/* 正面 */}
-          <group position={[0, 0, 0.015]}>
-            <mesh geometry={photoGeometry}>
-              <meshStandardMaterial
-                map={textures[obj.textureIndex]}
-                roughness={0.5} metalness={0}
-                emissive={CONFIG.colors.white} emissiveMap={textures[obj.textureIndex]} emissiveIntensity={1.0}
-                side={THREE.FrontSide}
-              />
-            </mesh>
-            <mesh geometry={borderGeometry} position={[0, -0.15, -0.01]}>
-              <meshStandardMaterial color={obj.borderColor} roughness={0.9} metalness={0} side={THREE.FrontSide} />
-            </mesh>
-          </group>
-          {/* 背面 */}
-          <group position={[0, 0, -0.015]} rotation={[0, Math.PI, 0]}>
-            <mesh geometry={photoGeometry}>
-              <meshStandardMaterial
-                map={textures[obj.textureIndex]}
-                roughness={0.5} metalness={0}
-                emissive={CONFIG.colors.white} emissiveMap={textures[obj.textureIndex]} emissiveIntensity={1.0}
-                side={THREE.FrontSide}
-              />
-            </mesh>
-            <mesh geometry={borderGeometry} position={[0, -0.15, -0.01]}>
-              <meshStandardMaterial color={obj.borderColor} roughness={0.9} metalness={0} side={THREE.FrontSide} />
-            </mesh>
-          </group>
-        </group>
+    <group ref={groupRef} rotation={layout.chaosRotation}>
+      <mesh position={[0, -0.08, -0.018]}>
+        <planeGeometry args={[1.42, 1.78]} />
+        <meshBasicMaterial color={layout.borderColor} side={THREE.DoubleSide} />
+      </mesh>
+      <mesh position={[0, 0.08, 0.01]}>
+        <planeGeometry args={[1.2, 1.42]} />
+        <meshBasicMaterial map={texture} toneMapped={false} side={THREE.DoubleSide} />
+      </mesh>
+    </group>
+  );
+}
+
+function PhotoOrnaments({ sceneState }: { sceneState: SceneState }) {
+  const textures = usePhotoTextures(PHOTO_PATHS);
+  const layouts = useMemo<PhotoLayout[]>(() => {
+    return new Array(CONFIG.counts.photos).fill(0).map((_, index) => {
+      const chaosPos = new THREE.Vector3(
+        (Math.random() - 0.5) * 64,
+        (Math.random() - 0.5) * 48,
+        (Math.random() - 0.5) * 58,
+      );
+      const [x, y, z] = getHeartSurfacePosition(index, CONFIG.counts.photos);
+      const targetPos = new THREE.Vector3(x, y, z + 14);
+      const feature = index % 8 === 0;
+
+      return {
+        chaosPos,
+        targetPos,
+        chaosRotation: new THREE.Euler(
+          Math.random() * Math.PI,
+          Math.random() * Math.PI,
+          Math.random() * Math.PI,
+        ),
+        rotationSpeed: new THREE.Vector3(
+          (Math.random() - 0.5) * 1.2,
+          (Math.random() - 0.5) * 1.2,
+          (Math.random() - 0.5) * 1.2,
+        ),
+        scale: feature ? 4.15 : 2.15 + Math.random() * 0.55,
+        roll: Math.sin(index * 1.7) * 0.34,
+        wobbleOffset: Math.random() * 12,
+        wobbleSpeed: 0.45 + Math.random() * 0.55,
+        borderColor: CONFIG.colors.borders[index % CONFIG.colors.borders.length],
+      };
+    });
+  }, []);
+
+  return (
+    <group>
+      {layouts.map((layout, index) => (
+        <PhotoCard
+          key={index}
+          layout={layout}
+          sceneState={sceneState}
+          texture={textures[index % textures.length]}
+        />
       ))}
     </group>
   );
-};
+}
 
-// --- Component: Christmas Elements ---
-const ChristmasElements = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const count = CONFIG.counts.elements;
-  const groupRef = useRef<THREE.Group>(null);
+function Experience({ sceneState }: { sceneState: SceneState }) {
+  const controlsRef = useRef<ElementRef<typeof OrbitControls>>(null);
 
-  const boxGeometry = useMemo(() => new THREE.BoxGeometry(0.8, 0.8, 0.8), []);
-  const sphereGeometry = useMemo(() => new THREE.SphereGeometry(0.5, 16, 16), []);
-  const caneGeometry = useMemo(() => new THREE.CylinderGeometry(0.15, 0.15, 1.2, 8), []);
-
-  const data = useMemo(() => {
-    return new Array(count).fill(0).map(() => {
-      const chaosPos = new THREE.Vector3((Math.random()-0.5)*60, (Math.random()-0.5)*60, (Math.random()-0.5)*60);
-      const h = CONFIG.tree.height;
-      const y = (Math.random() * h) - (h / 2);
-      const rBase = CONFIG.tree.radius;
-      const currentRadius = (rBase * (1 - (y + (h/2)) / h)) * 0.95;
-      const theta = Math.random() * Math.PI * 2;
-
-      const targetPos = new THREE.Vector3(currentRadius * Math.cos(theta), y, currentRadius * Math.sin(theta));
-
-      const type = Math.floor(Math.random() * 3);
-      let color; let scale = 1;
-      if (type === 0) { color = CONFIG.colors.giftColors[Math.floor(Math.random() * CONFIG.colors.giftColors.length)]; scale = 0.8 + Math.random() * 0.4; }
-      else if (type === 1) { color = CONFIG.colors.giftColors[Math.floor(Math.random() * CONFIG.colors.giftColors.length)]; scale = 0.6 + Math.random() * 0.4; }
-      else { color = Math.random() > 0.5 ? CONFIG.colors.red : CONFIG.colors.white; scale = 0.7 + Math.random() * 0.3; }
-
-      const rotationSpeed = { x: (Math.random()-0.5)*2.0, y: (Math.random()-0.5)*2.0, z: (Math.random()-0.5)*2.0 };
-      return { type, chaosPos, targetPos, color, scale, currentPos: chaosPos.clone(), chaosRotation: new THREE.Euler(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI), rotationSpeed };
-    });
-  }, [boxGeometry, sphereGeometry, caneGeometry]);
-
-  useFrame((_, delta) => {
-    if (!groupRef.current) return;
-    const isFormed = state === 'FORMED';
-    groupRef.current.children.forEach((child, i) => {
-      const mesh = child as THREE.Mesh;
-      const objData = data[i];
-      const target = isFormed ? objData.targetPos : objData.chaosPos;
-      objData.currentPos.lerp(target, delta * 1.5);
-      mesh.position.copy(objData.currentPos);
-      mesh.rotation.x += delta * objData.rotationSpeed.x; mesh.rotation.y += delta * objData.rotationSpeed.y; mesh.rotation.z += delta * objData.rotationSpeed.z;
-    });
-  });
-
-  return (
-    <group ref={groupRef}>
-      {data.map((obj, i) => {
-        let geometry; if (obj.type === 0) geometry = boxGeometry; else if (obj.type === 1) geometry = sphereGeometry; else geometry = caneGeometry;
-        return ( <mesh key={i} scale={[obj.scale, obj.scale, obj.scale]} geometry={geometry} rotation={obj.chaosRotation}>
-          <meshStandardMaterial color={obj.color} roughness={0.3} metalness={0.4} emissive={obj.color} emissiveIntensity={0.2} />
-        </mesh> )})}
-    </group>
-  );
-};
-
-// --- Component: Fairy Lights ---
-const FairyLights = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const count = CONFIG.counts.lights;
-  const groupRef = useRef<THREE.Group>(null);
-  const geometry = useMemo(() => new THREE.SphereGeometry(0.8, 8, 8), []);
-
-  const data = useMemo(() => {
-    return new Array(count).fill(0).map(() => {
-      const chaosPos = new THREE.Vector3((Math.random()-0.5)*60, (Math.random()-0.5)*60, (Math.random()-0.5)*60);
-      const h = CONFIG.tree.height; const y = (Math.random() * h) - (h / 2); const rBase = CONFIG.tree.radius;
-      const currentRadius = (rBase * (1 - (y + (h/2)) / h)) + 0.3; const theta = Math.random() * Math.PI * 2;
-      const targetPos = new THREE.Vector3(currentRadius * Math.cos(theta), y, currentRadius * Math.sin(theta));
-      const color = CONFIG.colors.lights[Math.floor(Math.random() * CONFIG.colors.lights.length)];
-      const speed = 2 + Math.random() * 3;
-      return { chaosPos, targetPos, color, speed, currentPos: chaosPos.clone(), timeOffset: Math.random() * 100 };
-    });
-  }, []);
-
-  useFrame((stateObj, delta) => {
-    if (!groupRef.current) return;
-    const isFormed = state === 'FORMED';
-    const time = stateObj.clock.elapsedTime;
-    groupRef.current.children.forEach((child, i) => {
-      const objData = data[i];
-      const target = isFormed ? objData.targetPos : objData.chaosPos;
-      objData.currentPos.lerp(target, delta * 2.0);
-      const mesh = child as THREE.Mesh;
-      mesh.position.copy(objData.currentPos);
-      const intensity = (Math.sin(time * objData.speed + objData.timeOffset) + 1) / 2;
-      if (mesh.material) { (mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = isFormed ? 3 + intensity * 4 : 0; }
-    });
-  });
-
-  return (
-    <group ref={groupRef}>
-      {data.map((obj, i) => ( <mesh key={i} scale={[0.15, 0.15, 0.15]} geometry={geometry}>
-          <meshStandardMaterial color={obj.color} emissive={obj.color} emissiveIntensity={0} toneMapped={false} />
-        </mesh> ))}
-    </group>
-  );
-};
-
-// --- Component: Top Star (No Photo, Pure Gold 3D Star) ---
-const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const groupRef = useRef<THREE.Group>(null);
-
-  const starShape = useMemo(() => {
-    const shape = new THREE.Shape();
-    const outerRadius = 1.3; const innerRadius = 0.7; const points = 5;
-    for (let i = 0; i < points * 2; i++) {
-      const radius = i % 2 === 0 ? outerRadius : innerRadius;
-      const angle = (i / (points * 2)) * Math.PI * 2 - Math.PI / 2;
-      i === 0 ? shape.moveTo(radius*Math.cos(angle), radius*Math.sin(angle)) : shape.lineTo(radius*Math.cos(angle), radius*Math.sin(angle));
-    }
-    shape.closePath();
-    return shape;
-  }, []);
-
-  const starGeometry = useMemo(() => {
-    return new THREE.ExtrudeGeometry(starShape, {
-      depth: 0.4, // 增加一点厚度
-      bevelEnabled: true, bevelThickness: 0.1, bevelSize: 0.1, bevelSegments: 3,
-    });
-  }, [starShape]);
-
-  // 纯金材质
-  const goldMaterial = useMemo(() => new THREE.MeshStandardMaterial({
-    color: CONFIG.colors.gold,
-    emissive: CONFIG.colors.gold,
-    emissiveIntensity: 1.5, // 适中亮度，既发光又有质感
-    roughness: 0.1,
-    metalness: 1.0,
-  }), []);
-
-  useFrame((_, delta) => {
-    if (groupRef.current) {
-      groupRef.current.rotation.y += delta * 0.5;
-      const targetScale = state === 'FORMED' ? 1 : 0;
-      groupRef.current.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), delta * 3);
-    }
-  });
-
-  return (
-    <group ref={groupRef} position={[0, CONFIG.tree.height / 2 + 1.8, 0]}>
-      <Float speed={2} rotationIntensity={0.2} floatIntensity={0.2}>
-        <mesh geometry={starGeometry} material={goldMaterial} />
-      </Float>
-    </group>
-  );
-};
-
-// --- Main Scene Experience ---
-const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number }) => {
-  const controlsRef = useRef<any>(null);
   useFrame(() => {
-    if (controlsRef.current) {
-      controlsRef.current.setAzimuthalAngle(controlsRef.current.getAzimuthalAngle() + rotationSpeed);
-      controlsRef.current.update();
-    }
+    if (!controlsRef.current || sceneState !== 'FORMED') return;
+    controlsRef.current.setAzimuthalAngle(controlsRef.current.getAzimuthalAngle() + 0.0014);
+    controlsRef.current.update();
   });
 
   return (
     <>
-      <PerspectiveCamera makeDefault position={[0, 8, 60]} fov={45} />
-      <OrbitControls ref={controlsRef} enablePan={false} enableZoom={true} minDistance={30} maxDistance={120} autoRotate={rotationSpeed === 0 && sceneState === 'FORMED'} autoRotateSpeed={0.3} maxPolarAngle={Math.PI / 1.7} />
+      <OrbitControls
+        ref={controlsRef}
+        enablePan={false}
+        enableZoom
+        minDistance={34}
+        maxDistance={82}
+        autoRotate={false}
+        rotateSpeed={0.45}
+        minPolarAngle={Math.PI * 0.24}
+        maxPolarAngle={Math.PI * 0.74}
+      />
 
-      <color attach="background" args={['#000300']} />
-      <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
+      <color attach="background" args={['#07050a']} />
+      <fog attach="fog" args={['#07050a', 28, 78]} />
+      <Stars radius={96} depth={45} count={4200} factor={4} saturation={0} fade speed={0.85} />
       <Environment preset="night" background={false} />
 
-      <ambientLight intensity={0.4} color="#003311" />
-      <pointLight position={[30, 30, 30]} intensity={100} color={CONFIG.colors.warmLight} />
-      <pointLight position={[-30, 10, -30]} intensity={50} color={CONFIG.colors.gold} />
-      <pointLight position={[0, -20, 10]} intensity={30} color="#ffffff" />
+      <ambientLight intensity={0.62} color="#fff1df" />
+      <pointLight position={[24, 24, 26]} intensity={90} color={CONFIG.colors.gold} />
+      <pointLight position={[-22, 6, -16]} intensity={70} color={CONFIG.colors.heart} />
+      <pointLight position={[0, -14, 18]} intensity={36} color="#fff8ef" />
 
-      <group position={[0, -6, 0]}>
-        <Foliage state={sceneState} />
+      <group position={[0, -2, 0]}>
+        <HeartDust sceneState={sceneState} />
         <Suspense fallback={null}>
-           <PhotoOrnaments state={sceneState} />
-           <ChristmasElements state={sceneState} />
-           <FairyLights state={sceneState} />
-           <TopStar state={sceneState} />
+          <PhotoOrnaments sceneState={sceneState} />
         </Suspense>
-        <Sparkles count={600} scale={50} size={8} speed={0.4} opacity={0.4} color={CONFIG.colors.silver} />
+        <Sparkles count={560} scale={54} size={7} speed={0.35} opacity={0.44} color={CONFIG.colors.gold} />
       </group>
 
       <EffectComposer>
-        <Bloom luminanceThreshold={0.8} luminanceSmoothing={0.1} intensity={1.5} radius={0.5} mipmapBlur />
-        <Vignette eskil={false} offset={0.1} darkness={1.2} />
+        <Bloom luminanceThreshold={0.58} luminanceSmoothing={0.18} intensity={1.35} radius={0.5} mipmapBlur />
+        <Vignette eskil={false} offset={0.18} darkness={1.05} />
       </EffectComposer>
     </>
   );
-};
+}
 
-// --- Gesture Controller ---
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  useEffect(() => {
-    let gestureRecognizer: GestureRecognizer;
-    let requestRef: number;
-
-    const setup = async () => {
-      onStatus("DOWNLOADING AI...");
-      try {
-        const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
-        gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
-            delegate: "GPU"
-          },
-          runningMode: "VIDEO",
-          numHands: 1
-        });
-        onStatus("REQUESTING CAMERA...");
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            videoRef.current.play();
-            onStatus("AI READY: SHOW HAND");
-            predictWebcam();
+function MemoryPolaroids({ formed }: { formed: boolean }) {
+  return (
+    <div className={`memory-polaroids ${formed ? 'is-formed' : ''}`} aria-hidden="true">
+      {POLAROID_LAYOUT.map((item, index) => (
+        <div
+          className="memory-polaroid"
+          key={item.path}
+          style={
+            {
+              '--x': `${item.x}vw`,
+              '--y': `${item.y}vh`,
+              '--sx': `${item.startX}vw`,
+              '--sy': `${item.startY}vh`,
+              '--r': `${item.rotate}deg`,
+              '--delay': `${item.delay}s`,
+            } as CSSProperties
           }
-        } else {
-            onStatus("ERROR: CAMERA PERMISSION DENIED");
-        }
-      } catch (err: any) {
-        onStatus(`ERROR: ${err.message || 'MODEL FAILED'}`);
-      }
-    };
-
-    const predictWebcam = () => {
-      if (gestureRecognizer && videoRef.current && canvasRef.current) {
-        if (videoRef.current.videoWidth > 0) {
-            const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
-            const ctx = canvasRef.current.getContext("2d");
-            if (ctx && debugMode) {
-                ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-                canvasRef.current.width = videoRef.current.videoWidth; canvasRef.current.height = videoRef.current.videoHeight;
-                if (results.landmarks) for (const landmarks of results.landmarks) {
-                        const drawingUtils = new DrawingUtils(ctx);
-                        drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
-                        drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
-                }
-            } else if (ctx && !debugMode) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-
-            if (results.gestures.length > 0) {
-              const name = results.gestures[0][0].categoryName; const score = results.gestures[0][0].score;
-              if (score > 0.4) {
-                 if (name === "Open_Palm") onGesture("CHAOS"); if (name === "Closed_Fist") onGesture("FORMED");
-                 if (debugMode) onStatus(`DETECTED: ${name}`);
-              }
-              if (results.landmarks.length > 0) {
-                const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
-                onMove(Math.abs(speed) > 0.01 ? speed : 0);
-              }
-            } else { onMove(0); if (debugMode) onStatus("AI READY: NO HAND"); }
-        }
-        requestRef = requestAnimationFrame(predictWebcam);
-      }
-    };
-    setup();
-    return () => cancelAnimationFrame(requestRef);
-  }, [onGesture, onMove, onStatus, debugMode]);
-
-  return (
-    <>
-      <video ref={videoRef} style={{ opacity: debugMode ? 0.6 : 0, position: 'fixed', top: 0, right: 0, width: debugMode ? '320px' : '1px', zIndex: debugMode ? 100 : -1, pointerEvents: 'none', transform: 'scaleX(-1)' }} playsInline muted autoPlay />
-      <canvas ref={canvasRef} style={{ position: 'fixed', top: 0, right: 0, width: debugMode ? '320px' : '1px', height: debugMode ? 'auto' : '1px', zIndex: debugMode ? 101 : -1, pointerEvents: 'none', transform: 'scaleX(-1)' }} />
-    </>
+        >
+          <span className="photo-fallback">PHOTO {index + 1}</span>
+          <img
+            src={item.path}
+            alt=""
+            onError={(event) => {
+              event.currentTarget.style.display = 'none';
+            }}
+          />
+        </div>
+      ))}
+    </div>
   );
-};
+}
 
-// --- App Entry ---
-export default function GrandTreeApp() {
-  const [sceneState, setSceneState] = useState<'CHAOS' | 'FORMED'>('CHAOS');
-  const [rotationSpeed, setRotationSpeed] = useState(0);
-  const [aiStatus, setAiStatus] = useState("INITIALIZING...");
-  const [debugMode, setDebugMode] = useState(false);
+export default function HeartPage() {
+  const previewFormed =
+    import.meta.env.DEV && new URLSearchParams(window.location.search).has('formed');
+  const [sceneState, setSceneState] = useState<SceneState>(previewFormed ? 'FORMED' : 'CHAOS');
+  const [entered, setEntered] = useState(false);
+  const [audioReady, setAudioReady] = useState(true);
+  const audioRef = useRef<HTMLAudioElement>(null);
+
+  const enterExperience = useCallback(async () => {
+    setEntered(true);
+    setSceneState('FORMED');
+
+    try {
+      await audioRef.current?.play();
+      setAudioReady(true);
+    } catch {
+      setAudioReady(false);
+    }
+  }, []);
+
+  const toggleShape = () => {
+    setSceneState((current) => (current === 'CHAOS' ? 'FORMED' : 'CHAOS'));
+  };
 
   return (
-    <div style={{ width: '100vw', height: '100vh', backgroundColor: '#000', position: 'relative', overflow: 'hidden' }}>
-      <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
-        <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
-            <Experience sceneState={sceneState} rotationSpeed={rotationSpeed} />
+    <main className="page-shell">
+      <audio ref={audioRef} src={MUSIC_PATH} loop preload="auto" />
+
+      <div className="canvas-layer">
+        <Canvas
+          dpr={[1, 2]}
+          camera={{ position: [0, 8, 58], fov: 45, near: 0.1, far: 150 }}
+          gl={{ toneMapping: THREE.ReinhardToneMapping, antialias: true }}
+        >
+          <Experience sceneState={sceneState} />
         </Canvas>
       </div>
-      <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />
 
-      {/* UI - Stats */}
-      <div style={{ position: 'absolute', bottom: '30px', left: '40px', color: '#888', zIndex: 10, fontFamily: 'sans-serif', userSelect: 'none' }}>
-        <div style={{ marginBottom: '15px' }}>
-          <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Memories</p>
-          <p style={{ fontSize: '24px', color: '#FFD700', fontWeight: 'bold', margin: 0 }}>
-            {CONFIG.counts.ornaments.toLocaleString()} <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>POLAROIDS</span>
-          </p>
-        </div>
-        <div>
-          <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Foliage</p>
-          <p style={{ fontSize: '24px', color: '#004225', fontWeight: 'bold', margin: 0 }}>
-            {(CONFIG.counts.foliage / 1000).toFixed(0)}K <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>EMERALD NEEDLES</span>
-          </p>
-        </div>
-      </div>
+      <div className="film-grain" aria-hidden="true" />
+      <MemoryPolaroids formed={sceneState === 'FORMED'} />
 
-      {/* UI - Buttons */}
-      <div style={{ position: 'absolute', bottom: '30px', right: '40px', zIndex: 10, display: 'flex', gap: '10px' }}>
-        <button onClick={() => setDebugMode(!debugMode)} style={{ padding: '12px 15px', backgroundColor: debugMode ? '#FFD700' : 'rgba(0,0,0,0.5)', border: '1px solid #FFD700', color: debugMode ? '#000' : '#FFD700', fontFamily: 'sans-serif', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
-           {debugMode ? 'HIDE DEBUG' : '🛠 DEBUG'}
+      <section className="hero-copy">
+        <p className="eyebrow">520 PHOTO HEART</p>
+        <h1>My only one</h1>
+        <p>
+          照片会慢慢聚成一颗爱心。把你的照片放进 <code>public/photos</code>，
+          它就会变成只属于你们的回忆星河。
+        </p>
+      </section>
+
+      <section className="control-panel">
+        <button className="primary-button" type="button" onClick={enterExperience}>
+          {entered ? '音乐播放中' : '进入这颗爱心'}
         </button>
-        <button onClick={() => setSceneState(s => s === 'CHAOS' ? 'FORMED' : 'CHAOS')} style={{ padding: '12px 30px', backgroundColor: 'rgba(0,0,0,0.5)', border: '1px solid rgba(255, 215, 0, 0.5)', color: '#FFD700', fontFamily: 'serif', fontSize: '14px', fontWeight: 'bold', letterSpacing: '3px', textTransform: 'uppercase', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
-           {sceneState === 'CHAOS' ? 'Assemble Tree' : 'Disperse'}
+        <button className="ghost-button" type="button" onClick={toggleShape}>
+          {sceneState === 'CHAOS' ? '聚成爱心' : '重新散开'}
         </button>
-      </div>
+        {!audioReady && (
+          <p className="audio-warning">浏览器拦截了音乐，请再点一次“进入这颗爱心”。</p>
+        )}
+      </section>
 
-      {/* UI - AI Status */}
-      <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', color: aiStatus.includes('ERROR') ? '#FF0000' : 'rgba(255, 215, 0, 0.4)', fontSize: '10px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '4px 8px', borderRadius: '4px' }}>
-        {aiStatus}
-      </div>
-    </div>
+      <p className="footer-note">Based on christmas-tree · Rebuilt as a 520 heart</p>
+    </main>
   );
 }
