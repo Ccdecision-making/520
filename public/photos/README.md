@@ -1,11 +1,12 @@
 Put your own photos in this folder.
 
-Use these names:
+This page currently uses 11 source photos:
 
 - `1.jpg`
 - `2.jpg`
 - `3.jpg`
 - ...
-- `20.jpg`
+- `11.jpg`
 
-Missing photos are replaced by built-in polaroid placeholders, so the page still works before you add your real photos.
+The 3D scene repeats these source photos across many floating polaroids.
+Missing photos are replaced by built-in polaroid placeholders.
